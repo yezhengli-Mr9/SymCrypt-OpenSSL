@@ -2534,6 +2534,168 @@ end:
 
 #endif // SCOSSL_SSHKDF
 
+#if OPENSSL_VERSION_MAJOR == 3
+// Encapsulates with encapCtx and checks that decapCtx recovers the same shared secret
+void TestKemRoundTrip(EVP_PKEY_CTX *encapCtx, EVP_PKEY_CTX *decapCtx)
+{
+    unsigned char *ciphertext = nullptr;
+    unsigned char *secret = nullptr;
+    unsigned char *decapSecret = nullptr;
+    size_t ciphertextLen = 0;
+    size_t secretLen = 0;
+    size_t decapSecretLen = 0;
+
+    if (EVP_PKEY_encapsulate(encapCtx, nullptr, &ciphertextLen, nullptr, &secretLen) <= 0)
+    {
+        handleOpenSSLError("EVP_PKEY_encapsulate size query");
+        goto end;
+    }
+
+    decapSecretLen = secretLen;
+    if ((ciphertext = (unsigned char *)OPENSSL_malloc(ciphertextLen)) == nullptr ||
+        (secret = (unsigned char *)OPENSSL_malloc(secretLen)) == nullptr ||
+        (decapSecret = (unsigned char *)OPENSSL_malloc(decapSecretLen)) == nullptr)
+    {
+        handleOpenSSLError("OPENSSL_malloc");
+        goto end;
+    }
+
+    if (EVP_PKEY_encapsulate(encapCtx, ciphertext, &ciphertextLen, secret, &secretLen) <= 0)
+    {
+        handleOpenSSLError("EVP_PKEY_encapsulate");
+        goto end;
+    }
+
+    if (EVP_PKEY_decapsulate(decapCtx, decapSecret, &decapSecretLen, ciphertext, ciphertextLen) <= 0)
+    {
+        handleOpenSSLError("EVP_PKEY_decapsulate");
+        goto end;
+    }
+
+    if (decapSecretLen != secretLen ||
+        memcmp(secret, decapSecret, secretLen) != 0)
+    {
+        handleError("KEM shared secret mismatch");
+    }
+
+end:
+    OPENSSL_free(ciphertext);
+    OPENSSL_clear_free(secret, secretLen);
+    OPENSSL_clear_free(decapSecret, decapSecretLen);
+}
+
+EVP_PKEY_CTX *TestKemDupCtx(EVP_PKEY_CTX *ctx, const char *stage)
+{
+    EVP_PKEY_CTX *copyCtx = EVP_PKEY_CTX_dup(ctx);
+
+    if (copyCtx == nullptr)
+    {
+        printf("EVP_PKEY_CTX_dup failed %s\n", stage);
+        handleOpenSSLError("EVP_PKEY_CTX_dup");
+    }
+
+    return copyCtx;
+}
+
+void TestKem(const char *algorithm)
+{
+    EVP_PKEY *key = nullptr;
+    EVP_PKEY_CTX *encapCtx = nullptr;
+    EVP_PKEY_CTX *decapCtx = nullptr;
+    EVP_PKEY_CTX *encapCopies[3] = {nullptr, nullptr, nullptr};
+    EVP_PKEY_CTX *decapCopy = nullptr;
+    size_t ciphertextLen = 0;
+    size_t secretLen = 0;
+
+    printf("Testing KEM %s\n", algorithm);
+
+    if ((key = EVP_PKEY_Q_keygen(nullptr, "provider=symcryptprovider", algorithm)) == nullptr)
+    {
+        handleOpenSSLError("EVP_PKEY_Q_keygen");
+        goto end;
+    }
+
+    if ((encapCtx = EVP_PKEY_CTX_new_from_pkey(nullptr, key, "provider=symcryptprovider")) == nullptr ||
+        (decapCtx = EVP_PKEY_CTX_new_from_pkey(nullptr, key, "provider=symcryptprovider")) == nullptr)
+    {
+        handleOpenSSLError("EVP_PKEY_CTX_new_from_pkey");
+        goto end;
+    }
+
+    if (EVP_PKEY_encapsulate_init(encapCtx, nullptr) <= 0)
+    {
+        handleOpenSSLError("EVP_PKEY_encapsulate_init");
+        goto end;
+    }
+
+    if (EVP_PKEY_decapsulate_init(decapCtx, nullptr) <= 0)
+    {
+        handleOpenSSLError("EVP_PKEY_decapsulate_init");
+        goto end;
+    }
+
+    // Copy the encapsulation context after initialization, after a size query,
+    // and after a full encapsulation. Hybrid KEMs initialize part of their
+    // state lazily, so each copy must be usable on its own.
+    encapCopies[0] = TestKemDupCtx(encapCtx, "after encapsulate init");
+
+    if (EVP_PKEY_encapsulate(encapCtx, nullptr, &ciphertextLen, nullptr, &secretLen) <= 0)
+    {
+        handleOpenSSLError("EVP_PKEY_encapsulate size query");
+        goto end;
+    }
+
+    encapCopies[1] = TestKemDupCtx(encapCtx, "after encapsulate size query");
+
+    TestKemRoundTrip(encapCtx, decapCtx);
+
+    encapCopies[2] = TestKemDupCtx(encapCtx, "after encapsulate");
+    decapCopy = TestKemDupCtx(decapCtx, "after decapsulate");
+
+    // The copies must not depend on the original contexts
+    EVP_PKEY_CTX_free(encapCtx);
+    encapCtx = nullptr;
+    EVP_PKEY_CTX_free(decapCtx);
+    decapCtx = nullptr;
+
+    for (int i = 0; i < sizeof(encapCopies) / sizeof(encapCopies[0]); i++)
+    {
+        TestKemRoundTrip(encapCopies[i], decapCopy);
+    }
+
+    printf("KEM %s succeeded\n", algorithm);
+
+end:
+    for (int i = 0; i < sizeof(encapCopies) / sizeof(encapCopies[0]); i++)
+    {
+        EVP_PKEY_CTX_free(encapCopies[i]);
+    }
+    EVP_PKEY_CTX_free(decapCopy);
+    EVP_PKEY_CTX_free(decapCtx);
+    EVP_PKEY_CTX_free(encapCtx);
+    EVP_PKEY_free(key);
+}
+
+void TestKems()
+{
+    const char *algorithms[] = {
+        "MLKEM512",
+        "MLKEM768",
+        "MLKEM1024",
+        "X25519MLKEM768",
+        "SecP256r1MLKEM768",
+        "SecP384r1MLKEM1024",
+    };
+
+    for (int i = 0; i < sizeof(algorithms) / sizeof(algorithms[0]); i++)
+    {
+        TestKem(algorithms[i]);
+    }
+
+    printf("%s", SeparatorLine);
+}
+#endif // OPENSSL_VERSION_MAJOR == 3
+
 int main(int argc, char** argv)
 {
 #if OPENSSL_VERSION_MAJOR == 3
@@ -2628,6 +2790,12 @@ int main(int argc, char** argv)
 #endif
 
 #if OPENSSL_VERSION_MAJOR == 3
+    // The SymCrypt provider implements ML-KEM and its hybrids
+    if (symcrypt_provider != NULL)
+    {
+        TestKems();
+    }
+
     OSSL_PROVIDER_unload(symcrypt_provider);
 #endif
 
